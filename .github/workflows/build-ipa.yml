@@ -1,0 +1,67 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      # Meta's SDK 1.1 needs Xcode 26.4 or later.
+      - name: Select the newest Xcode 26
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -1)
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate the Xcode project
+        run: xcodegen generate
+
+      # Unsigned: the app is signed later, on Windows, with your own Apple ID.
+      - name: Build (unsigned)
+        run: |
+          xcodebuild build \
+            -project PlaceFacts.xcodeproj \
+            -scheme PlaceFacts \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            > build.log 2>&1 || true
+          grep -n -E "error:|BUILD SUCCEEDED|BUILD FAILED" build.log | head -200 || true
+          grep -q "BUILD SUCCEEDED" build.log
+
+      - name: Show error context
+        if: failure()
+        run: |
+          grep -n -B2 -A6 -E "error:" build.log | head -300 || true
+          tail -40 build.log || true
+
+      - name: Package the IPA
+        run: |
+          rm -rf Payload
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/PlaceFacts.app Payload/
+          zip -qry PlaceFacts-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: PlaceFacts-unsigned-ipa
+          path: PlaceFacts-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
