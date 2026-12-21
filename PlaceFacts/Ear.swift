@@ -68,11 +68,13 @@ final class Ear {
     /// Switches the microphone off and gives the sound back to other apps.
     func close() {
         cancelled = true
-        opened = false
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        if opened {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+        opened = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 

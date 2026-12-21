@@ -170,7 +170,7 @@ final class AppModel: ObservableObject {
                     misses = 0
                     continue
                 }
-                guard !glasses.busy, Date() >= nextTry else { continue }
+                guard glasses.isRegistered, !glasses.busy, Date() >= nextTry else { continue }
                 if await glasses.openSession() {
                     misses = 0
                     problem = nil
