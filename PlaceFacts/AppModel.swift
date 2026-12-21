@@ -38,6 +38,11 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Go quiet when you talk over it.
+    @Published var stopWhenITalk = UserDefaults.standard.object(forKey: "stopWhenITalk") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(stopWhenITalk, forKey: "stopWhenITalk") }
+    }
+
     private var booted = false
     private var canListen = false
     private var turn: Task<Void, Never>?
@@ -46,8 +51,10 @@ final class AppModel: ObservableObject {
     private var lastUse = Date()
     /// A double tap while Claude was talking: stop, and listen again.
     private var interrupted = false
-    /// A single tap while Claude was talking: just stop.
+    /// A single tap: just stop.
     private var hushed = false
+    /// A tap while Claude was thinking: do not say the answer.
+    private var dropped = false
 
     /// A session nobody uses ends by itself, to save the battery of the glasses and the phone.
     private static let sleepAfter: TimeInterval = 30 * 60
@@ -63,7 +70,10 @@ final class AppModel: ObservableObject {
         glasses.onSingleTap = { [weak self] in self?.hush() }
         mediaTaps.onDoubleTap = { [weak self] in self?.tap() }
         mediaTaps.onSingleTap = { [weak self] in self?.hush() }
-        ear.onPartial = { [weak self] in self?.hearing = $0 }
+        ear.onPartial = { [weak self] in
+            // While it talks, the microphone may hear the app itself.
+            if self?.phase == .listening { self?.hearing = $0 }
+        }
         ear.onInterrupted = { [weak self] in self?.hush() }
         glasses.startMonitoring()
     }
@@ -78,7 +88,7 @@ final class AppModel: ObservableObject {
     private func startLive(greet: Bool) async -> Bool {
         if live { return true }
         guard phase == .off else { return false }
-        guard ClaudeKey.load() != nil else {
+        guard SavedKey.claude.load() != nil else {
             problem = "Add your Claude API key first. Tap Setup."
             return false
         }
@@ -204,7 +214,9 @@ final class AppModel: ObservableObject {
             speaker.stop()
         case .listening:
             ear.cancel()
-        case .starting, .looking, .thinking, .stopping:
+        case .looking, .thinking:
+            drop()
+        case .starting, .stopping:
             break
         }
     }
@@ -216,12 +228,22 @@ final class AppModel: ObservableObject {
             hushed = true
             speaker.stop()
         case .listening:
+            hushed = true
             ear.cancel()
+        case .looking, .thinking:
+            drop()
         case .ready:
             speaker.stop()
-        default:
+        case .off, .starting, .stopping:
             break
         }
+    }
+
+    private func drop() {
+        guard !dropped else { return }
+        dropped = true
+        speaker.stop()
+        sounds.playDone()
     }
 
     // MARK: - Talking back and forth
@@ -242,15 +264,18 @@ final class AppModel: ObservableObject {
     /// Listens, answers, and listens again until nobody says anything.
     private func converse() async {
         var tapped = true
+        /// What you said over the last answer.
+        var cutIn: String?
         while live {
+            interrupted = false
+            hushed = false
+            dropped = false
             var question: String?
-            if canListen {
-                phase = .listening
-                hearing = ""
-                sounds.playListening()
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                let hints = placeName.isEmpty ? [] : [placeName]
-                switch await ear.listen(patience: tapped ? 3 : 7, hints: hints) {
+            if let words = cutIn {
+                question = words
+                cutIn = nil
+            } else if canListen {
+                switch await hear(patience: tapped ? 3 : 7) {
                 case .cancelled:
                     sounds.playDone()
                     return
@@ -261,10 +286,6 @@ final class AppModel: ObservableObject {
                         return
                     }
                 case .words(let words):
-                    if Self.isGoodbye(words) {
-                        sounds.playDone()
-                        return
-                    }
                     question = words
                 }
             } else if !tapped {
@@ -272,19 +293,62 @@ final class AppModel: ObservableObject {
             }
             guard live else { return }
 
-            interrupted = false
-            hushed = false
+            if let words = question {
+                if Phrases.goodbye.match(words) {
+                    sounds.playDone()
+                    return
+                }
+                if Phrases.holdOn.match(words) {
+                    tapped = false
+                    continue
+                }
+                // "What am I looking at?" on its own: ask for context first, then take the photo.
+                if Self.needsEyes(words), words.split(separator: " ").count <= 10 {
+                    guard let full = await addContext(to: words) else {
+                        sounds.playDone()
+                        return
+                    }
+                    question = full
+                }
+            }
+
             do {
                 let answer = try await answer(question)
-                guard live else { return }
-                await sayAloud(answer)
+                guard live, !dropped else { return }
+                cutIn = await sayAloud(answer)
             } catch {
-                guard live else { return }
+                guard live, !dropped else { return }
                 await report(error)
                 return
             }
             if hushed { return }
             tapped = interrupted
+        }
+    }
+
+    private func hear(patience: TimeInterval, pause: TimeInterval = 1.6) async -> Ear.Heard {
+        phase = .listening
+        hearing = ""
+        sounds.playListening()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        return await ear.listen(patience: patience, pause: pause, hints: placeName.isEmpty ? [] : [placeName])
+    }
+
+    /// Lets you say more before the photo. Silence, "no" or a double tap means "go ahead".
+    /// - Returns: the question with the context, or nil when you changed your mind.
+    private func addContext(to question: String) async -> String? {
+        phase = .talking
+        speaker.say("Okay. Any context?")
+        await speaker.waitUntilDone()
+        guard live, !hushed else { return nil }
+        switch await hear(patience: 4, pause: 2.5) {
+        case .cancelled:
+            return hushed ? nil : question
+        case .silence:
+            return question
+        case .words(let words):
+            if Phrases.changedMind.match(words) { return nil }
+            return Phrases.nothingToAdd.match(words) ? question : "\(question) Context: \(words)"
         }
     }
 
@@ -310,25 +374,31 @@ final class AppModel: ObservableObject {
     /// One question and one answer, without listening afterwards.
     private func single(_ work: @escaping @MainActor () async throws -> String) {
         guard phase == .off || phase == .ready else { return }
-        guard ClaudeKey.load() != nil else {
+        guard SavedKey.claude.load() != nil else {
             problem = "Add your Claude API key first. Tap Setup."
             return
         }
         speaker.stop()
         problem = nil
+        interrupted = false
+        hushed = false
+        dropped = false
         phase = .thinking
         if !live { playOnly() }
         let background = BackgroundTime()
         background.begin()
         turn = Task {
             do {
-                await sayAloud(try await work())
+                let answer = try await work()
+                if !dropped { await say(answer) }
             } catch {
-                await report(error)
+                if !dropped { await report(error) }
             }
             background.end()
             lastUse = Date()
-            if phase != .stopping { phase = live ? .ready : .off }
+            guard phase != .stopping else { return }
+            phase = live ? .ready : .off
+            if interrupted { beginTurn() }
         }
     }
 
@@ -344,7 +414,25 @@ final class AppModel: ObservableObject {
             look: live ? { try await self.look() } : nil)
     }
 
-    private func sayAloud(_ text: String) async {
+    /// Says an answer, and stops the moment you talk over it.
+    /// - Returns: what you said over it.
+    private func sayAloud(_ text: String) async -> String? {
+        guard canListen, stopWhenITalk else {
+            await say(text)
+            return nil
+        }
+        phase = .talking
+        hearing = ""
+        speaker.say(text)
+        let words = await ear.overhear(script: text, while: { speaker.isTalking }, interrupted: {
+            speaker.stop()
+            phase = .listening
+        })
+        await speaker.waitUntilDone()
+        return words
+    }
+
+    private func say(_ text: String) async {
         phase = .talking
         speaker.say(text)
         await speaker.waitUntilDone()
@@ -353,7 +441,15 @@ final class AppModel: ObservableObject {
     private func report(_ error: Error) async {
         let text = (error as? Problem)?.text ?? error.localizedDescription
         problem = text
-        await sayAloud(text)
+        await say(text)
+    }
+
+    /// Plays the chosen voice, from the Setup screen.
+    func tryVoice() {
+        guard phase == .off || phase == .ready else { return }
+        if !live { playOnly() }
+        speaker.stop()
+        speaker.say("Hi! This is how I'll sound when we're out exploring together.")
     }
 
     // MARK: - Looking
@@ -361,7 +457,7 @@ final class AppModel: ObservableObject {
     /// Takes a photo with the glasses. It is only held in memory.
     private func look() async throws -> Data {
         phase = .looking
-        speaker.say("Taking a look.")
+        if !dropped { speaker.say("Taking a look.") }
         for _ in 0..<100 where glasses.busy {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -384,16 +480,10 @@ final class AppModel: ObservableObject {
     /// Questions that clearly need a photo skip a step. For the rest, Claude decides.
     private static func needsEyes(_ question: String) -> Bool {
         let text = question.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
-        return ["what is this", "what's this", "what am i looking", "look at", "in front of me", "can you see",
+        return ["what is this", "what's this", "whats this", "what am i looking", "i'm looking at", "i am looking at",
+                "tell me about this", "look at", "in front of me", "can you see",
                 "do you see", "take a picture", "take a photo", "what building is", "what place is"]
             .contains { text.contains($0) }
-    }
-
-    private static func isGoodbye(_ words: String) -> Bool {
-        let text = words.lowercased().filter { $0.isLetter || $0 == " " }.trimmingCharacters(in: .whitespaces)
-        return ["stop", "bye", "goodbye", "never mind", "nevermind", "thats all", "thats it", "thanks", "thank you",
-                "ok thanks", "okay thanks", "ok thank you", "okay thank you", "no thanks", "no thank you",
-                "im good", "be quiet"].contains(text)
     }
 
     // MARK: - Small helpers
@@ -432,6 +522,39 @@ final class AppModel: ObservableObject {
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         return UIImage(cgImage: image).jpegData(compressionQuality: 0.8)
+    }
+}
+
+/// Short things people say that the app handles itself.
+enum Phrases {
+    case goodbye, holdOn, changedMind, nothingToAdd
+
+    private var list: [String] {
+        switch self {
+        case .goodbye:
+            return ["stop", "bye", "goodbye", "never mind", "nevermind", "thats all", "thats it", "thanks", "thank you",
+                    "no thanks", "no thank you", "im good", "be quiet", "quiet", "shut up", "stop talking", "stop it",
+                    "enough", "thats enough", "hush", "shush", "cancel"]
+        case .holdOn:
+            return ["wait", "hold on", "hang on", "pause", "hey", "hey claude", "claude", "one second"]
+        case .changedMind:
+            return ["stop", "never mind", "nevermind", "cancel", "shut up", "forget it", "wait stop"]
+        case .nothingToAdd:
+            return ["no", "nope", "nah", "nothing", "none", "no context", "not really", "just look", "go ahead", "go",
+                    "thats it", "thats all", "no thanks", "no thank you", "im good", "take it", "take the picture"]
+        }
+    }
+
+    func match(_ words: String) -> Bool {
+        var text = words.lowercased().filter { $0.isLetter || $0 == " " }.trimmingCharacters(in: .whitespaces)
+        for opener in ["ok ", "okay ", "hey ", "claude ", "oh ", "please ", "no "] where text.hasPrefix(opener) {
+            if list.contains(text) { return true }
+            text.removeFirst(opener.count)
+        }
+        for closer in [" please", " claude", " now"] where text.hasSuffix(closer) {
+            text.removeLast(closer.count)
+        }
+        return list.contains(text)
     }
 }
 

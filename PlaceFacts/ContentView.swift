@@ -47,7 +47,7 @@ struct ContentView: View {
         }
         .onAppear {
             model.boot()
-            if ClaudeKey.load() == nil { showSetup = true }
+            if SavedKey.claude.load() == nil { showSetup = true }
         }
         .onChange(of: picked) { _, item in
             guard let item else { return }
@@ -83,6 +83,8 @@ struct ContentView: View {
             HStack {
                 if model.phase == .talking {
                     Button("Be quiet") { model.hush() }
+                } else if model.phase == .looking || model.phase == .thinking {
+                    Button("Cancel") { model.hush() }
                 }
                 if model.live {
                     Button("Stop session", role: .destructive) { model.stop() }
@@ -110,7 +112,7 @@ struct ContentView: View {
         case .off: return "Start once, then put your phone in your pocket."
         case .ready: return "Double-tap your glasses and talk. Say nothing and I'll tell you what you're looking at."
         case .listening: return "Tap to cancel."
-        case .talking: return model.live ? "Double-tap to interrupt." : ""
+        case .talking: return model.live ? "Talk over it or double-tap to interrupt." : ""
         default: return ""
         }
     }
@@ -168,21 +170,26 @@ struct SetupView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var glasses: GlassesLink
     @EnvironmentObject private var conversation: Conversation
+    @EnvironmentObject private var speaker: Speaker
     @State private var confirmForget = false
     @Environment(\.dismiss) private var dismiss
-    @State private var draft = ""
-    @State private var hasKey = ClaudeKey.load() != nil
-    @State private var keyMessage: String?
 
     var body: some View {
         NavigationStack {
             List {
-                keySection
+                Section {
+                    KeyEditor(key: .claude) { $0.hasPrefix("sk-ant-") ? nil : "That does not look like a Claude key. Keys start with sk-ant-." }
+                } header: {
+                    Text("1. Claude API key")
+                } footer: {
+                    Text("Make one at platform.claude.com. It stays in this phone's Keychain.")
+                }
                 glassesSections
+                voiceSection
                 Section {
                     Toggle("Use my location", isOn: $model.useLocation)
                 } header: {
-                    Text("4. Location (optional)")
+                    Text("5. Location (optional)")
                 } footer: {
                     Text("Helps Claude name the exact place. Your location is sent to Claude with each question, and saved with the conversation on this phone.")
                 }
@@ -212,7 +219,6 @@ struct SetupView: View {
             .task(id: glasses.isRegistered) {
                 if glasses.isRegistered { await glasses.refreshCameraPermission() }
             }
-            .onDisappear { draft = "" }
         }
     }
 
@@ -229,34 +235,27 @@ struct SetupView: View {
                     Button("Forget everything", role: .destructive) { conversation.forgetEverything() }
                 }
         } header: {
-            Text("5. Memory")
+            Text("6. Memory")
         } footer: {
             Text("The last conversations are kept word for word, and older ones as short notes. Only text is saved, on this phone. No photos and no sound.")
         }
     }
 
-    private var keySection: some View {
+    private var voiceSection: some View {
         Section {
-            row("Key", hasKey ? "saved" : "missing", hasKey)
-            SecureField(hasKey ? "Paste a new key to replace it" : "Paste your key here", text: $draft)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("Save key") { saveKey() }
-                .disabled(draft.isEmpty)
-            if hasKey {
-                Button("Delete key", role: .destructive) {
-                    ClaudeKey.delete()
-                    hasKey = false
-                    keyMessage = "Key deleted."
-                }
+            KeyEditor(key: .voice) { $0.hasPrefix("sk-ant-") ? "That is your Claude key. Paste your Deepgram key here." : nil }
+            Picker("Voice", selection: $speaker.voice) {
+                ForEach(NaturalVoice.all) { Text($0.name).tag($0.id) }
             }
-            if let keyMessage {
-                Text(keyMessage).foregroundStyle(.secondary)
+            Button("Hear it") { model.tryVoice() }
+            if let problem = speaker.problem {
+                Text(problem).foregroundStyle(.red)
             }
+            Toggle("Stop when I talk over it", isOn: $model.stopWhenITalk)
         } header: {
-            Text("1. Claude API key")
+            Text("4. Natural voice")
         } footer: {
-            Text("Make one at platform.claude.com. It stays in this phone's Keychain.")
+            Text("Make a free key at console.deepgram.com. Without one, the iPhone's own voice is used. With one, the answers are sent to Deepgram to be read out.")
         }
     }
 
@@ -279,6 +278,16 @@ struct SetupView: View {
     }
 
     private func row(_ title: String, _ value: String, _ good: Bool) -> some View {
+        StatusRow(title: title, value: value, good: good)
+    }
+}
+
+private struct StatusRow: View {
+    let title: String
+    let value: String
+    let good: Bool
+
+    var body: some View {
         HStack {
             Text(title)
             Spacer()
@@ -286,15 +295,47 @@ struct SetupView: View {
                 .foregroundStyle(good ? Color.green : Color.secondary)
         }
     }
+}
 
-    private func saveKey() {
-        let key = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        draft = ""
-        guard ClaudeKey.looksValid(key) else {
-            keyMessage = "That does not look like a Claude key. Keys start with sk-ant-."
-            return
+/// Paste, save and delete one key. A saved key is never shown again.
+private struct KeyEditor: View {
+    let key: SavedKey
+    /// What is wrong with a pasted key, or nil when it looks fine.
+    let complaint: (String) -> String?
+    @State private var draft = ""
+    @State private var saved = false
+    @State private var message: String?
+
+    var body: some View {
+        StatusRow(title: "Key", value: saved ? "saved" : "missing", good: saved)
+            .onAppear { saved = key.load() != nil }
+        SecureField(saved ? "Paste a new key to replace it" : "Paste your key here", text: $draft)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+        Button("Save key") { save() }
+            .disabled(draft.isEmpty)
+        if saved {
+            Button("Delete key", role: .destructive) {
+                key.delete()
+                saved = false
+                message = "Key deleted."
+            }
         }
-        hasKey = ClaudeKey.save(key)
-        keyMessage = hasKey ? "Saved." : "The phone did not save the key. Try again."
+        if let message {
+            Text(message).foregroundStyle(.secondary)
+        }
+    }
+
+    private func save() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft = ""
+        if let problem = complaint(text) {
+            message = problem
+        } else if text.count < 20 || text.contains(where: \.isWhitespace) {
+            message = "That does not look like a whole key. Copy it again."
+        } else {
+            saved = key.save(text)
+            message = saved ? "Saved." : "The phone did not save the key. Try again."
+        }
     }
 }

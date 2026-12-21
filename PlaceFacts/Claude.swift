@@ -1,19 +1,22 @@
 import Foundation
 import Security
 
-/// The owner's Claude API key. It lives only in this phone's Keychain.
-enum ClaudeKey {
-    private static let base: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "placefacts.claude",
-        kSecAttrAccount as String: "api-key",
-    ]
+/// A key the owner typed in. It lives only in this phone's Keychain.
+struct SavedKey {
+    static let claude = SavedKey(account: "api-key")
+    static let voice = SavedKey(account: "deepgram-key")
 
-    static func looksValid(_ key: String) -> Bool {
-        key.hasPrefix("sk-ant-") && key.count > 20 && !key.contains(where: { $0.isWhitespace })
+    private let account: String
+
+    private var base: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "placefacts.claude",
+            kSecAttrAccount as String: account,
+        ]
     }
 
-    static func save(_ key: String) -> Bool {
+    func save(_ key: String) -> Bool {
         delete()
         var item = base
         item[kSecValueData as String] = Data(key.utf8)
@@ -21,7 +24,7 @@ enum ClaudeKey {
         return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
 
-    static func load() -> String? {
+    func load() -> String? {
         var query = base
         query[kSecReturnData as String] = true
         var result: CFTypeRef?
@@ -30,7 +33,7 @@ enum ClaudeKey {
         return String(data: data, encoding: .utf8)
     }
 
-    static func delete() {
+    func delete() {
         SecItemDelete(base as CFDictionary)
     }
 }
@@ -64,7 +67,7 @@ enum ClaudeClient {
 
     static func send(_ model: ClaudeModel, system: String, messages: [[String: Any]],
                      tools: [[String: Any]]) async throws -> ClaudeReply {
-        guard let key = ClaudeKey.load() else { throw Problem("Add your Claude API key first. Tap Setup.") }
+        guard let key = SavedKey.claude.load() else { throw Problem("Add your Claude API key first. Tap Setup.") }
         var body: [String: Any] = [
             "model": model.id,
             "max_tokens": 4000,

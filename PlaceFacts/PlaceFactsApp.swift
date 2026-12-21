@@ -25,6 +25,7 @@ struct PlaceFactsApp: App {
                 .environmentObject(model)
                 .environmentObject(model.glasses)
                 .environmentObject(model.conversation)
+                .environmentObject(model.speaker)
                 .onOpenURL { url in
                     // Only Meta AI's callbacks go to the SDK.
                     guard
