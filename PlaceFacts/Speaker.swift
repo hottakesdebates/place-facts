@@ -29,7 +29,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     func waitUntilDone() async {
         repeat {
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         } while synthesizer.isSpeaking
         speaking = false
     }

@@ -21,14 +21,16 @@ targets:
         product: MWDATCore
       - package: MetaWearablesDAT
         product: MWDATCamera
+      - package: MetaWearablesDAT
+        product: MWDATInputs
     settings:
       base:
         # No hyphens: Meta's registration rejects them in a bundle ID.
         PRODUCT_BUNDLE_IDENTIFIER: com.placefacts.k3w8r5
         INFOPLIST_FILE: PlaceFacts/Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "0.1"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.2"
+        CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
 

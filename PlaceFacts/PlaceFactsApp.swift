@@ -24,7 +24,7 @@ struct PlaceFactsApp: App {
             ContentView()
                 .environmentObject(model)
                 .environmentObject(model.glasses)
-                .environmentObject(model.speaker)
+                .environmentObject(model.conversation)
                 .onOpenURL { url in
                     // Only Meta AI's callbacks go to the SDK.
                     guard
@@ -37,16 +37,16 @@ struct PlaceFactsApp: App {
     }
 }
 
-/// What the Action Button runs: opens the app and asks about whatever the glasses see.
+/// What the Action Button runs: the same as a double tap on the glasses. Starts a session if there is none.
 struct AskAboutPlaceIntent: AppIntent {
     static var title: LocalizedStringResource = "What am I looking at?"
-    static var description = IntentDescription("Takes a photo with your glasses and tells you about the place.")
+    static var description = IntentDescription("Talk to Claude through your glasses. Say nothing and it tells you what you are looking at.")
     static var openAppWhenRun = true
 
     @MainActor
     func perform() async throws -> some IntentResult {
         AppModel.shared.boot()
-        AppModel.shared.askWithGlasses()
+        AppModel.shared.tap()
         return .result()
     }
 }

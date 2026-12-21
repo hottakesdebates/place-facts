@@ -17,13 +17,19 @@ final class LocationHelper: NSObject, CLLocationManagerDelegate {
         if manager.authorizationStatus == .notDetermined { manager.requestWhenInUseAuthorization() }
     }
 
-    /// Call when the photo starts: the location usually arrives before the photo does.
-    func refresh() {
+    /// Follows along during a session, also while the phone is in a pocket.
+    func start() {
+        askPermission()
+        manager.distanceFilter = 50
+        manager.pausesLocationUpdatesAutomatically = false
+        manager.allowsBackgroundLocationUpdates = true
+        manager.startUpdatingLocation()
+    }
+
+    func stop() {
+        manager.stopUpdatingLocation()
+        manager.allowsBackgroundLocationUpdates = false
         latest = nil
-        switch manager.authorizationStatus {
-        case .authorizedWhenInUse, .authorizedAlways: manager.requestLocation()
-        default: askPermission()
-        }
     }
 
     func describe() async -> String? {

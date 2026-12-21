@@ -3,58 +3,36 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var speaker: Speaker
+    @EnvironmentObject private var conversation: Conversation
     @State private var question = ""
     @State private var picked: PhotosPickerItem?
     @State private var showSetup = false
     @FocusState private var typing: Bool
 
+    private var idle: Bool { model.phase == .off || model.phase == .ready }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
-                    Button {
-                        typing = false
-                        model.askWithGlasses()
-                    } label: {
-                        Label("What am I looking at?", systemImage: "eyeglasses")
-                            .font(.title2.bold())
-                            .frame(maxWidth: .infinity, minHeight: 80)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.busy)
-
-                    HStack(spacing: 8) {
-                        if model.busy { ProgressView() }
-                        Text(model.status).foregroundStyle(.secondary)
-                    }
-
+                    controls
                     if let problem = model.problem {
                         Text(problem)
                             .foregroundStyle(.red)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-
-                    TextField("Place name, if you know it (optional)", text: $model.placeName)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($typing)
-                        .submitLabel(.done)
-
+                    if !model.hearing.isEmpty {
+                        Text(model.hearing).italic().frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    askRow
                     if let photo = model.photo {
                         Image(uiImage: photo)
                             .resizable()
                             .scaledToFit()
-                            .frame(maxHeight: 220)
+                            .frame(maxHeight: 200)
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
-
-                    if let answer = model.answer { answerView(answer) }
-
-                    PhotosPicker(selection: $picked, matching: .images) {
-                        Label("Use a photo from my phone instead", systemImage: "photo")
-                    }
-                    .disabled(model.busy)
-                    .padding(.top, 8)
+                    transcript
                 }
                 .padding()
             }
@@ -76,49 +54,112 @@ struct ContentView: View {
             picked = nil
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self) {
-                    model.askAboutLibraryPhoto(data)
+                    model.ask(aboutLibraryPhoto: data)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func answerView(_ answer: String) -> some View {
-        Text(answer)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
+    private var controls: some View {
+        Button {
+            typing = false
+            if model.live { model.tap() } else { model.start() }
+        } label: {
+            Text(mainTitle)
+                .font(.title2.bold())
+                .frame(maxWidth: .infinity, minHeight: 80)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(model.phase == .listening ? .green : .accentColor)
+        .disabled([.starting, .looking, .thinking, .stopping].contains(model.phase) || (!model.live && !idle))
 
-        HStack {
-            Button("Tell me more") { model.followUp("Tell me more about it.") }
-                .disabled(!model.canFollowUp)
-            if speaker.speaking {
-                Button("Stop talking") { model.stopTalking() }
-            } else {
-                Button("Say it again") { model.repeatAnswer() }
-                    .disabled(model.busy)
+        Text(hint)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+
+        if model.live || model.phase == .talking {
+            HStack {
+                if model.phase == .talking {
+                    Button("Be quiet") { model.hush() }
+                }
+                if model.live {
+                    Button("Stop session", role: .destructive) { model.stop() }
+                }
             }
-        }
-        .buttonStyle(.bordered)
-
-        HStack {
-            TextField("Ask a question about it", text: $question)
-                .textFieldStyle(.roundedBorder)
-                .focused($typing)
-                .submitLabel(.send)
-                .onSubmit { sendQuestion() }
-            Button("Ask") { sendQuestion() }
-                .disabled(!model.canFollowUp || question.isEmpty)
-        }
-
-        if let cost = model.costLine {
-            Text(cost).font(.footnote).foregroundStyle(.secondary)
+            .buttonStyle(.bordered)
         }
     }
 
-    private func sendQuestion() {
-        guard model.canFollowUp else { return }
+    private var mainTitle: String {
+        switch model.phase {
+        case .off: return "Start"
+        case .starting: return "Starting..."
+        case .ready: return "Talk"
+        case .listening: return "Listening..."
+        case .looking: return "Taking a look..."
+        case .thinking: return "Thinking..."
+        case .talking: return "Talking"
+        case .stopping: return "Stopping..."
+        }
+    }
+
+    private var hint: String {
+        switch model.phase {
+        case .off: return "Start once, then put your phone in your pocket."
+        case .ready: return "Double-tap your glasses and talk. Say nothing and I'll tell you what you're looking at."
+        case .listening: return "Tap to cancel."
+        case .talking: return model.live ? "Double-tap to interrupt." : ""
+        default: return ""
+        }
+    }
+
+    @ViewBuilder
+    private var askRow: some View {
+        HStack {
+            TextField("Type a question", text: $question)
+                .textFieldStyle(.roundedBorder)
+                .focused($typing)
+                .submitLabel(.send)
+                .onSubmit { send() }
+            Button("Ask") { send() }
+                .disabled(!idle || question.isEmpty)
+            PhotosPicker(selection: $picked, matching: .images) {
+                Image(systemName: "photo").accessibilityLabel("Ask about a photo from my phone")
+            }
+            .disabled(!idle)
+        }
+        TextField("Place name, if you know it (optional)", text: $model.placeName)
+            .textFieldStyle(.roundedBorder)
+            .focused($typing)
+            .submitLabel(.done)
+    }
+
+    @ViewBuilder
+    private var transcript: some View {
+        if conversation.cents > 0 {
+            Text(String(format: "Spent since you opened the app: about %.1f cents", conversation.cents))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        ForEach(conversation.memory.turns.reversed()) { turn in
+            VStack(alignment: .leading, spacing: 4) {
+                Text(turn.at.formatted(date: .abbreviated, time: .shortened))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(turn.question).bold()
+                Text(turn.answer).textSelection(.enabled)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Divider()
+        }
+    }
+
+    private func send() {
+        guard idle, !question.isEmpty else { return }
         typing = false
-        model.followUp(question)
+        model.ask(typed: question)
         question = ""
     }
 }
@@ -126,6 +167,8 @@ struct ContentView: View {
 struct SetupView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var glasses: GlassesLink
+    @EnvironmentObject private var conversation: Conversation
+    @State private var confirmForget = false
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
     @State private var hasKey = ClaudeKey.load() != nil
@@ -141,7 +184,17 @@ struct SetupView: View {
                 } header: {
                     Text("4. Location (optional)")
                 } footer: {
-                    Text("Helps Claude name the exact place. Your location is sent to Claude with the photo.")
+                    Text("Helps Claude name the exact place. Your location is sent to Claude with each question, and saved with the conversation on this phone.")
+                }
+                memorySection
+                Section {
+                    row("Microphone", model.micName, model.micName != "off")
+                    row("Glasses taps", glasses.tapState, glasses.tapState == "active")
+                    row("Double taps heard", "\(glasses.tapsHeard)", glasses.tapsHeard > 0)
+                } header: {
+                    Text("Check")
+                } footer: {
+                    Text("Tap Start on the main screen first. Then double-tap your glasses and watch the number go up.")
                 }
                 if let error = glasses.lastError {
                     Section("Last problem") {
@@ -160,6 +213,25 @@ struct SetupView: View {
                 if glasses.isRegistered { await glasses.refreshCameraPermission() }
             }
             .onDisappear { draft = "" }
+        }
+    }
+
+    private var memorySection: some View {
+        Section {
+            row("Conversations remembered", "\(conversation.memory.turns.count)", !conversation.memory.turns.isEmpty)
+            if !conversation.memory.summary.isEmpty {
+                DisclosureGroup("Notes from older conversations") {
+                    Text(conversation.memory.summary).textSelection(.enabled)
+                }
+            }
+            Button("Forget everything", role: .destructive) { confirmForget = true }
+                .confirmationDialog("Forget all conversations?", isPresented: $confirmForget, titleVisibility: .visible) {
+                    Button("Forget everything", role: .destructive) { conversation.forgetEverything() }
+                }
+        } header: {
+            Text("5. Memory")
+        } footer: {
+            Text("The last conversations are kept word for word, and older ones as short notes. Only text is saved, on this phone. No photos and no sound.")
         }
     }
 

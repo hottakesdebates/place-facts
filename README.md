@@ -1,23 +1,28 @@
 # Place Facts
 
-Look at a fort, a statue or an old building through Ray-Ban Meta glasses, press one button, and hear its history.
+Talk with Claude through Ray-Ban Meta glasses. Made for visiting places: look at a fort, a statue or an old building, double-tap your glasses, and hear its history.
 
-1. The glasses take a photo.
-2. The photo goes to Claude, with the place name or location if you give one.
-3. The answer is read out loud, through the glasses when they are your phone's audio output.
+- **Double-tap and talk:** Claude answers, then listens for your reply. It takes a photo when it needs to see.
+- **Double-tap and say nothing:** it takes a photo and tells you what you are looking at.
+- **Double-tap while it talks:** it stops and listens. A single tap just stops it.
+- **Memory:** it remembers earlier conversations, also after you stop.
 
-You can then ask follow-up questions about the same photo.
+Press Start once with the app on screen. After that the phone can stay in your pocket. A session ends by itself after 30 minutes without use.
 
 ## What you need
 
 - Ray-Ban Meta glasses, with Developer Mode switched on in the Meta AI app
 - An iPhone on iOS 17.2 or later
-- Your own Claude API key, typed into the app. An answer costs about 1 cent.
+- Your own Claude API key, typed into the app. An answer costs about 1 to 2 cents.
+
+Hearing taps uses a part of Meta's toolkit that is still marked experimental. The Talk button and the iPhone's Action Button do the same thing.
 
 ## Privacy
 
 - Your API key stays in the iPhone's Keychain. There is no key in this repository.
-- The app saves no photos. Each one is held in memory and sent to the Claude API.
+- Photos are never saved. Each one is held in memory and sent to the Claude API.
+- Sound is never saved. The microphone stays on during a session, but sound is only used while the app is listening. Speech becomes text on the phone when the phone supports that, and otherwise through Apple.
+- The text of your conversations is saved on your phone and sent to Claude as memory. Setup has a button to forget it.
 - Location is off until you switch it on.
 
 ## Build

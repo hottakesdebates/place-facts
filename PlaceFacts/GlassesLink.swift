@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import MWDATCore
 import MWDATCamera
+import MWDATInputs
 
 /// What one attempt to take a photo through the glasses produced.
 struct CaptureOutcome {
@@ -31,6 +32,21 @@ final class GlassesLink: ObservableObject {
     @Published private(set) var streamText = "none"
     @Published private(set) var busy = false
     @Published var lastError: String?
+    /// Whether the glasses are sending taps, in words for the Setup screen.
+    @Published private(set) var tapState = "off"
+    @Published private(set) var tapsHeard = 0
+
+    /// A double tap on the side of the glasses, during an open session.
+    var onDoubleTap: (() -> Void)?
+    /// A single tap. The glasses pause the session, and this class resumes it.
+    var onSingleTap: (() -> Void)?
+
+    private let inputTokens = ListenerTokenBag()
+    private var inputTask: Task<Void, Never>?
+    private var attachTask: Task<Void, Never>?
+    private var inputsAdded = false
+    private var sessionPaused = false
+    private var ending = false
 
     private var selector: AutoDeviceSelector?
     private var session: DeviceSession?
@@ -136,6 +152,95 @@ final class GlassesLink: ObservableObject {
         }
     }
 
+    // MARK: - Open session (needed for taps)
+
+    var sessionOpen: Bool { session != nil && !sessionStopped }
+
+    /// Opens a session and keeps it open, so the glasses can send taps.
+    func openSession() async -> Bool {
+        if sessionOpen { return sessionStarted }
+        guard !busy, isRegistered, let selector else { return false }
+        busy = true
+        defer { busy = false }
+        guard await waitUntil(10, { self.deviceName != nil }) else {
+            lastError = "No glasses found (are they on, unfolded and connected?)"
+            return false
+        }
+        problems.removeAll()
+        do {
+            try startSession(with: selector)
+        } catch {
+            lastError = "Glasses session: \(error.localizedDescription)"
+            await endSession()
+            return false
+        }
+        guard await waitUntil(25, { self.sessionStarted }) else {
+            lastError = join("The glasses session did not start (state: \(sessionText))")
+            await endSession()
+            return false
+        }
+        lastError = nil
+        return true
+    }
+
+    /// Asks the glasses for taps. They stop after a pause, a photo, or taking the glasses off, so this runs again then.
+    private func attachInputs(after seconds: Double) {
+        attachTask?.cancel()
+        attachTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard let self, !Task.isCancelled, !self.ending, self.sessionStarted, let session = self.session else { return }
+            self.dropInputs()
+            do {
+                guard let inputs = try session.addInputs() else {
+                    self.tapState = "not offered by the glasses"
+                    return
+                }
+                self.inputsAdded = true
+                self.tapState = "starting"
+                self.listen(to: inputs)
+            } catch {
+                self.tapState = "failed: \(error)"
+            }
+        }
+    }
+
+    private func listen(to inputs: Inputs) {
+        inputs.statePublisher.listen { [weak self] (state: InputsState) in
+            let text = String(describing: state)
+            let stopped: Bool
+            if case .inactive = state { stopped = true } else { stopped = false }
+            Task { @MainActor [weak self] in
+                guard let self, self.inputsAdded else { return }
+                let wasOn = self.tapState == "active"
+                self.tapState = text
+                if stopped && wasOn { self.attachInputs(after: 2) }
+            }
+        }.store(in: inputTokens)
+
+        inputs.errorPublisher.listen { [weak self] (error: InputsError) in
+            let text = "\(error)"
+            Task { @MainActor [weak self] in self?.tapState = "problem: \(text)" }
+        }.store(in: inputTokens)
+
+        let events = inputs.events
+        inputTask = Task { @MainActor [weak self] in
+            for await event in events {
+                guard case .select = event else { continue }
+                self?.tapsHeard += 1
+                self?.onDoubleTap?()
+            }
+        }
+    }
+
+    private func dropInputs() {
+        inputTask?.cancel()
+        inputTask = nil
+        inputTokens.clear()
+        if inputsAdded { try? session?.removeInputs() }
+        inputsAdded = false
+        tapState = "off"
+    }
+
     // MARK: - One photo
 
     /// Takes one photo: glasses session, camera stream, still capture, then everything off again.
@@ -188,6 +293,7 @@ final class GlassesLink: ObservableObject {
                 return out
             }
         }
+        if sessionPaused { session?.resume() }
         let started = await waitUntil(25) { self.sessionStarted }
         guard started, let session else {
             out.failureStage = "session"
@@ -261,7 +367,9 @@ final class GlassesLink: ObservableObject {
 
         // 6. Everything off again
         stopCamera()
-        if !keepSessionOpen {
+        if keepSessionOpen {
+            attachInputs(after: 0.5)
+        } else {
             await endSession()
         }
         if out.detail == nil, !problems.isEmpty {
@@ -295,11 +403,22 @@ final class GlassesLink: ObservableObject {
             if case .started = state { isStarted = true } else { isStarted = false }
             let isStopped: Bool
             if case .stopped = state { isStopped = true } else { isStopped = false }
+            let isPaused: Bool
+            if case .paused = state { isPaused = true } else { isPaused = false }
             Task { @MainActor [weak self] in
                 guard let self, self.sessionGeneration == generation else { return }
                 self.sessionText = text
+                let justStarted = isStarted && !self.sessionStarted
+                let justPaused = isPaused && !self.sessionPaused
                 self.sessionStarted = isStarted
+                self.sessionPaused = isPaused
+                if justStarted { self.attachInputs(after: 0.5) }
+                if justPaused {
+                    self.onSingleTap?()
+                    self.resumeSoon()
+                }
                 if isStopped {
+                    self.dropInputs()
                     self.sessionStopped = true
                     self.session = nil
                     self.camera = nil
@@ -317,6 +436,15 @@ final class GlassesLink: ObservableObject {
         }.store(in: sessionTokens)
 
         try newSession.start()
+    }
+
+    /// A single tap pauses the session. Bring it back, so double taps keep working.
+    private func resumeSoon() {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard let self, self.sessionPaused, !self.ending else { return }
+            self.session?.resume()
+        }
     }
 
     private func listen(to stream: MWDATCamera.Stream) {
@@ -364,6 +492,11 @@ final class GlassesLink: ObservableObject {
     }
 
     private func endSession() async {
+        ending = true
+        defer { ending = false }
+        attachTask?.cancel()
+        dropInputs()
+        sessionPaused = false
         guard let current = session else {
             sessionTokens.clear()
             return

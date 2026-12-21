@@ -67,6 +67,7 @@
 		<string>bluetooth-central</string>
 		<string>bluetooth-peripheral</string>
 		<string>external-accessory</string>
+		<string>location</string>
 	</array>
 	<key>UISupportedExternalAccessoryProtocols</key>
 	<array>
@@ -77,6 +78,10 @@
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>Needed to connect to your Meta glasses.</string>
 
+	<key>NSMicrophoneUsageDescription</key>
+	<string>So you can talk to Claude through your glasses.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Turns what you say into text for Claude.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Helps name the place you are looking at. Only used when you turn it on.</string>
 
